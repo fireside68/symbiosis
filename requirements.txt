@@ -1,7 +1,7 @@
 # Direct dependencies only; pip resolves the rest. Regenerate the exact
 # transitive closure with `pip freeze` if you need a fully pinned lockfile.
 
-Django==5.2.17
+Django==5.2.20
 dj-database-url==3.1.2
 python-dotenv==1.2.3
 
