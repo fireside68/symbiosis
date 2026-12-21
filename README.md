@@ -15,7 +15,8 @@
 
 - **Claims are a single conditional `UPDATE`.** `claimEvent` runs `UPDATE … WHERE id = ? AND status = 'open' AND tenant_id IN (your tenants)`. If two analysts click Claim at the same instant, the database picks exactly one winner; there's no read-then-write race to lose. See `api/schema.py`.
 - **"Not yours" looks the same as "doesn't exist."** Tenant scoping is folded into that same `WHERE`, so a failed claim never reveals whether an event ID exists in someone else's tenant.
-- **The audit log is append-only at the database level.** A Postgres trigger (`events/migrations/0003_append_only_trigger.py`) raises on any `UPDATE` or `DELETE` of `AnalystAction`. The app can't tamper with history even if it wanted to.
+- **The audit log is append-only at the database level.** A Postgres trigger (`events/migrations/0003_append_only_trigger.py`) raises on any `UPDATE` or `DELETE` of `AnalystAction`. The app can't tamper with history even if it wanted to. Django admin treats `AnalystAction`, `Event` and `RawAlert` as read-only too, so local dev on SQLite doesn't quietly allow what production refuses.
+- **Tenant isolation is checked at every entry point.** The `events` query, both mutations and the live subscription each verify membership on their own. The subscription checks the WebSocket's session user, since that is a different code path from the HTTP resolvers.
 - **Evidence and interpretation are separate tables.** `RawAlert` keeps the payload exactly as received; `Event` is Symbiosis's reading of it. Re-scoring or fixing a parser never destroys the original.
 - **Two clocks per event.** `occurred_at` is what the device claims (and an attacker could influence); `received_at` is what the server knows.
 - **Locations are snapshotted.** Robots move. An event records where the device was when it fired, not where it is now.
@@ -74,7 +75,7 @@ It shows up at the top of the feed without a refresh.
 
 ### With Postgres and Redis
 
-`docker-compose.yaml` starts Postgres (on port 5433) and Redis. Point the app at them and run a Celery worker alongside the web server:
+`docker-compose.yaml` starts Postgres (on port 5433) and Redis. Point the app at them, either with `export` as below or by copying `.env.example` to `.env` (loaded automatically; real environment variables win), and run a Celery worker alongside the web server:
 
 ```bash
 docker compose up -d
@@ -104,13 +105,42 @@ mutation { resolveEvent(id: 3, note: "False positive, maintenance window") { ok 
 subscription { eventUpdates(tenantId: 1) { intent event { id status summary } } }
 ```
 
-Ingest is a plain JSON endpoint:
+`events` pages with an ID cursor (`after`), and an update's `intent` is `added`, `updated` or `removed` ("removed" meaning it left the open-events board, not that it was deleted).
+
+Ingest is a plain JSON endpoint (`payload` must be a JSON object):
 
 ```
 POST /ingest/
 { "tenant_id": 1, "source_id": "ids-01", "source_type": "ids",
   "payload": { "message": "...", "severity": "high", "timestamp": "2026-12-21T18:00:00Z" } }
 ```
+
+## Tests and CI
+
+```bash
+pip install -r requirements-dev.txt
+python manage.py test                              # SQLite; Postgres-only tests skip
+coverage run manage.py test && coverage report     # 100% on measured app code
+```
+
+The suite covers the claim race, cross-tenant rejection that doesn't leak whether an event exists, the HTTP and WebSocket auth paths separately, live delivery over a real Channels `WebsocketCommunicator`, read-only admin enforcement (actual add/change/delete attempts), and ingest validation and idempotency.
+
+`events/test_postgres.py` covers what SQLite can't: the append-only trigger rejecting `UPDATE`/`DELETE`, and a real concurrency test where 10 threads on 10 connections hit the same claim at once through a `threading.Barrier` and exactly one wins. They run when `DATABASE_URL` points at Postgres:
+
+```bash
+docker compose up -d
+DATABASE_URL=postgres://symbiosis:symbiosis@localhost:5433/symbiosis python manage.py test
+```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs two jobs on every push and PR: SQLite with a 90% coverage floor, and the full suite against a real `postgres:16` service container so the trigger and concurrency tests actually execute.
+
+## Known gaps
+
+- No password reset or self-service accounts; users come from `createsuperuser` or `seed_demo`.
+- `login`/`logout` share the CSRF-exempt GraphQL endpoint. Fine for a token-less API with no browser clients sharing cookies with untrusted pages; revisit if that changes.
+- No rate limiting on `/ingest/` or `login`.
+- `Membership.role` exists, but nothing branches on it yet.
+- `myTenants` isn't paginated, and an `events` page caps at 200.
 
 ## Project layout
 
