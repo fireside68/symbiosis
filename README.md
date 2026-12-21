@@ -1,160 +1,156 @@
 # Symbiosis
 
-A multi-tenant security-event triage backend. Physical/network security
-devices (IDS, firewalls, card readers, cameras, robots) report alerts →
-they're normalized into actionable events → analysts triage them in real
-time over a GraphQL API with live subscriptions.
+**Real-time, multi-tenant security event triage.** Devices (IDS sensors, firewalls, badge readers, cameras, robots) fire raw alerts at Symbiosis; it normalizes them into events, pushes them live to every analyst watching that tenant, and lets exactly one analyst claim each event, with an audit trail the database itself refuses to rewrite.
 
-## The invariants this is built around
+![Symbiosis dashboard: a live feed of security events with severity badges, one claimed and in progress](docs/dashboard.png)
 
-1. **Append-only audit trail, enforced in the database, not the app.**
-   `AnalystAction` rows can't be `UPDATE`d or `DELETE`d — a Postgres trigger
-   (`events/migrations/0003_append_only_trigger.py`) raises if you try.
-   The app can have bugs; the audit log still can't be falsified from it.
-   This only exists under Postgres (SQLite has no trigger support), which
-   is why `events/admin.py` also makes `AnalystAction` read-only in Django
-   admin — otherwise local dev's admin would silently allow what
-   production's database refuses.
-2. **Race-safe claiming via conditional `UPDATE`.** `claimEvent` runs
-   `UPDATE events SET status='in_progress' WHERE id=X AND status='open'`
-   and checks the row count. Two analysts claiming the same event at once —
-   the database decides exactly one winner; no app-level locking.
-3. **Evidence and interpretation are separate tables.** `RawAlert.payload`
-   is the untouched device payload; `Event` is what a Celery task derives
-   from it. `occurred_at` (device-claimed, attacker-influenceable) is kept
-   separate from `received_at` (what we actually know). `Event.location`
-   is snapshotted at creation, not a live pointer to the device — the
-   audit trail shouldn't shift under you if a robot moves later.
-4. **Tenant isolation is enforced at every entry point, not just at the
-   query filter.** `Membership(user, tenant)` is checked by the `events`
-   query, both mutations (folded into the same conditional `UPDATE`, so a
-   cross-tenant claim fails identically to "already claimed" — no separate
-   error that would confirm an event ID exists in a tenant you can't see),
-   and the subscription (checked against `ws.scope["user"]`, since that's
-   a different code path from the HTTP resolvers' `request.user`).
+## What it does
 
-## Quickstart (SQLite, zero infra)
+1. **Ingest.** A device `POST`s a raw alert to `/ingest/`. The payload is stored untouched as evidence (`RawAlert`) and the request returns `202 Accepted` immediately.
+2. **Normalize.** After the transaction commits, a Celery task turns the raw alert into an `Event`: parses the timestamp, picks a summary, finds or registers the device, scores severity, and snapshots the device's location at that moment.
+3. **Broadcast.** The new event is published to the tenant's channel group. Every analyst subscribed to that tenant over GraphQL subscriptions sees it appear without refreshing.
+4. **Triage.** Analysts claim an event (open → in progress) and resolve it with a note (in progress → resolved). Each transition is written to an append-only `AnalystAction` log in the same transaction.
+
+## Design decisions worth a look
+
+- **Claims are a single conditional `UPDATE`.** `claimEvent` runs `UPDATE … WHERE id = ? AND status = 'open' AND tenant_id IN (your tenants)`. If two analysts click Claim at the same instant, the database picks exactly one winner; there's no read-then-write race to lose. See `api/schema.py`.
+- **"Not yours" looks the same as "doesn't exist."** Tenant scoping is folded into that same `WHERE`, so a failed claim never reveals whether an event ID exists in someone else's tenant.
+- **The audit log is append-only at the database level.** A Postgres trigger (`events/migrations/0003_append_only_trigger.py`) raises on any `UPDATE` or `DELETE` of `AnalystAction`. The app can't tamper with history even if it wanted to. Django admin treats `AnalystAction`, `Event` and `RawAlert` as read-only too, so local dev on SQLite doesn't quietly allow what production refuses.
+- **Tenant isolation is checked at every entry point.** The `events` query, both mutations and the live subscription each verify membership on their own. The subscription checks the WebSocket's session user, since that is a different code path from the HTTP resolvers.
+- **Evidence and interpretation are separate tables.** `RawAlert` keeps the payload exactly as received; `Event` is Symbiosis's reading of it. Re-scoring or fixing a parser never destroys the original.
+- **Two clocks per event.** `occurred_at` is what the device claims (and an attacker could influence); `received_at` is what the server knows.
+- **Locations are snapshotted.** Robots move. An event records where the device was when it fired, not where it is now.
+- **Side effects wait for commit.** Task dispatch and live broadcasts use `transaction.on_commit`, so nobody is ever notified about a row that later rolled back.
+- **Cursor pagination on the feed.** Offsets skip or repeat rows on a live, growing list; the `events` query pages by last-seen ID instead.
+- **The dashboard is a plain client of the public API.** `/dashboard/` is a static page that talks to the same GraphQL endpoint (HTTP for queries and mutations, `graphql-ws` for subscriptions) that any other client would.
+
+## Stack
+
+| Layer | Choice |
+| --- | --- |
+| Web framework | Django 5.2 (ASGI via Daphne) |
+| API | GraphQL with [Strawberry](https://strawberry.rocks/): queries, mutations, subscriptions |
+| Realtime | Django Channels; Redis channel layer in production, in-memory locally |
+| Background work | Celery; Redis broker in production, eager (inline) locally |
+| Database | PostgreSQL 16 in production, SQLite for zero-setup local dev |
+| Admin | Django admin with [Unfold](https://unfoldadmin.com/) for tenants and memberships |
+| Auth | Django sessions, shared by HTTP and WebSocket connections |
+
+## Run it locally
+
+Needs Python 3.12+.
 
 ```bash
+python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 python manage.py migrate
-python manage.py seed_demo      # two tenants, a scoped analyst, five alerts
-uvicorn config.asgi:application --port 8000
+python manage.py seed_demo     # two tenants, three users, five sample alerts
+python manage.py runserver
 ```
 
-Open **http://localhost:8000/dashboard/** — log in as `analyst` /
-`analystpw1` (seeded; a member of Acme Robotics only — see the command's
-output for the full account list). Claim an event and watch it update
-live; open `/admin/` as `admin` / `adminpw123` for the Django admin.
+Open <http://localhost:8000/dashboard/> and log in as `analyst` / `analystpw1`.
 
-**Must run under an ASGI server (`uvicorn`/`daphne`), not
-`manage.py runserver`.** Channels dropped its `runserver` override in 4.x,
-and plain `runserver` only speaks WSGI/HTTP — the subscription's WebSocket
-upgrade would never reach the consumer.
+With no `REDIS_URL` set, everything runs in one process: Celery tasks execute inline and the channel layer is in memory. That's enough to see the whole flow.
 
-## Running with Postgres + Redis
+### Demo accounts (from `seed_demo`)
+
+| User | Password | Can see |
+| --- | --- | --- |
+| `analyst` | `analystpw1` | Acme Robotics only |
+| `outsider` | `outsiderpw1` | Nothing (every query is rejected) |
+| `admin` | `adminpw123` | Django admin at `/admin/` |
+
+### Watch an alert arrive live
+
+With the dashboard open, fire an alert from another terminal:
 
 ```bash
-docker compose up -d          # Postgres on :5433, Redis on :6379
-cp .env.example .env           # then uncomment DATABASE_URL and REDIS_URL
-python manage.py migrate
-uvicorn config.asgi:application --port 8000
-celery -A config worker -l info   # separate process, for real async task processing
+curl -X POST localhost:8000/ingest/ \
+  -H 'content-type: application/json' \
+  -d '{"tenant_id": 1, "source_id": "reader-22", "source_type": "card_reader",
+       "payload": {"message": "Tailgating detected at loading dock door", "severity": "high"}}'
 ```
 
-`.env` is loaded automatically (`python-dotenv`, see `config/settings.py`)
-and real environment variables always win over it. Without `REDIS_URL` set,
-Celery runs tasks eagerly in-process and Channels uses an in-memory layer —
-convenient for local dev, but only correct for a single process (won't fan
-out across a separate worker, or multiple web processes).
+It shows up at the top of the feed without a refresh.
 
-## API
+### With Postgres and Redis
 
-- `POST /ingest/` — `{tenant_id, source_id, source_type, payload}` → `202`
-  with the new `RawAlert`'s id. `payload` must be a JSON object.
-- `/graphql/` — Strawberry GraphQL, query + mutation + subscription on one
-  endpoint (HTTP for query/mutation, WebSocket `graphql-transport-ws` for
-  subscription).
-  - `login(username, password)` / `logout` — Django session auth.
-  - `me` — current username or `null`; lets a client check for an existing
-    session without forcing a re-login after a refresh.
-  - `myTenants` — tenants the current analyst is a member of.
-  - `events(tenantId, status?, severity?, first?, after?)` — id-based
-    cursor (`after`), not offset, since offset breaks against a live feed.
-  - `claimEvent(id)` / `resolveEvent(id, note?)` — the conditional updates.
-  - `eventUpdates(tenantId)` subscription — `intent` is `added` / `updated`
-    / `removed` (`removed` meaning "left an open-events board", since a
-    resolved event still exists, just not as something to triage).
-- `/dashboard/` — a small reference client (inline HTML/CSS/JS, no build
-  step) exercising the schema the way a real client would: `fetch()` for
-  query/mutation, `graphql-ws` (CDN) for the subscription.
-- `/admin/` — Django admin (Unfold theme). `Event`, `AnalystAction`, and
-  `RawAlert` are read-only here by design (see invariants above); use the
-  GraphQL API to actually change state.
-
-## Testing
-
-```bash
-pip install -r requirements-dev.txt   # adds daphne + coverage; see below
-python manage.py test                 # SQLite: 48 tests, 3 skipped (Postgres-only)
-
-coverage run manage.py test && coverage report   # 100% on measured app code, see .coveragerc
-```
-
-`requirements-dev.txt` adds `daphne` on top of `requirements.txt`. It's
-not a runtime dependency — the app is served by `uvicorn` — but
-`channels.testing`'s `__init__` unconditionally imports
-`daphne.testing.DaphneProcess` even if you only want `WebsocketCommunicator`,
-so it's a hard dependency of testing the subscription at all.
-
-Coverage: the conditional-update race (`claimEvent` called twice on the
-same event — see below for the *real*, multi-thread version of this),
-cross-tenant claim/resolve rejection, the `events` query's filters and
-its and the subscription's independent auth/membership checks, every
-`events`/`ingest` admin page's read-only enforcement (an actual
-add/change/delete attempt, not just checking a method's return value),
-ingest validation (missing/invalid fields, non-object payload, unknown
-tenant), `process_raw_alert`'s idempotency and severity mapping, and
-`broadcast()`'s group/payload shape and no-channel-layer no-op. The
-subscription test confirms live delivery over an actual Channels
-`WebsocketCommunicator` — i.e. the same mechanism `/dashboard/` depends
-on, not a mocked stand-in.
-
-### Postgres-only tests
-
-`events/test_postgres.py` covers two things SQLite genuinely cannot:
-the append-only trigger (`events/migrations/0003`) actually rejecting
-an `UPDATE`/`DELETE` at the database level, and a real-concurrency
-version of the claim race — 10 actual threads with 10 separate
-connections hitting the same conditional `UPDATE` at once via a
-`threading.Barrier`, not two sequential calls in one process. Both are
-skipped automatically unless `DATABASE_URL` points at Postgres:
+`docker-compose.yaml` starts Postgres (on port 5433) and Redis. Point the app at them, either with `export` as below or by copying `.env.example` to `.env` (loaded automatically; real environment variables win), and run a Celery worker alongside the web server:
 
 ```bash
 docker compose up -d
-DATABASE_URL=postgres://symbiosis:symbiosis@localhost:5433/symbiosis \
-    python manage.py test
+export DATABASE_URL=postgres://symbiosis:symbiosis@localhost:5433/symbiosis
+export REDIS_URL=redis://localhost:6379/0
+python manage.py migrate        # also installs the append-only audit trigger
+python manage.py seed_demo
+python manage.py runserver      # terminal 1
+celery -A config worker -l info # terminal 2
 ```
 
-### CI
+## API at a glance
 
-`.github/workflows/ci.yml` runs on every push/PR: a SQLite job (fast,
-no services, `coverage report --fail-under=90`) and a Postgres job (a
-real `postgres:16` service container, runs the *full* suite against
-it — so the trigger and concurrency tests actually execute instead of
-skipping, and everything else gets exercised against the real engine
-too, not only SQLite).
+The GraphQL endpoint is `/graphql/` (Strawberry's GraphiQL explorer is served there in a browser).
+
+```graphql
+mutation { login(username: "analyst", password: "analystpw1") { ok message } }
+
+query { myTenants { id name } }
+
+query { events(tenantId: 1, status: "open", first: 20) { id severity summary occurredAt } }
+
+mutation { claimEvent(id: 3) { ok message event { id status } } }
+
+mutation { resolveEvent(id: 3, note: "False positive, maintenance window") { ok message } }
+
+subscription { eventUpdates(tenantId: 1) { intent event { id status summary } } }
+```
+
+`events` pages with an ID cursor (`after`), and an update's `intent` is `added`, `updated` or `removed` ("removed" meaning it left the open-events board, not that it was deleted).
+
+Ingest is a plain JSON endpoint (`payload` must be a JSON object):
+
+```
+POST /ingest/
+{ "tenant_id": 1, "source_id": "ids-01", "source_type": "ids",
+  "payload": { "message": "...", "severity": "high", "timestamp": "2026-12-21T18:00:00Z" } }
+```
+
+## Tests and CI
+
+```bash
+pip install -r requirements-dev.txt
+python manage.py test                              # SQLite; Postgres-only tests skip
+coverage run manage.py test && coverage report     # 100% on measured app code
+```
+
+The suite covers the claim race, cross-tenant rejection that doesn't leak whether an event exists, the HTTP and WebSocket auth paths separately, live delivery over a real Channels `WebsocketCommunicator`, read-only admin enforcement (actual add/change/delete attempts), and ingest validation and idempotency.
+
+`events/test_postgres.py` covers what SQLite can't: the append-only trigger rejecting `UPDATE`/`DELETE`, and a real concurrency test where 10 threads on 10 connections hit the same claim at once through a `threading.Barrier` and exactly one wins. They run when `DATABASE_URL` points at Postgres:
+
+```bash
+docker compose up -d
+DATABASE_URL=postgres://symbiosis:symbiosis@localhost:5433/symbiosis python manage.py test
+```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs two jobs on every push and PR: SQLite with a 90% coverage floor, and the full suite against a real `postgres:16` service container so the trigger and concurrency tests actually execute.
 
 ## Known gaps
 
-- No password reset / user self-service; accounts are created via
-  `createsuperuser` or `seed_demo`. Fine for an internal analyst tool,
-  not for anything self-serve.
-- `login`/`logout` run over the same CSRF-exempt GraphQL endpoint as
-  everything else — fine for a token-less API with no browser clients
-  sharing cookies with untrusted pages; revisit if that changes.
+- No password reset or self-service accounts; users come from `createsuperuser` or `seed_demo`.
+- `login`/`logout` share the CSRF-exempt GraphQL endpoint. Fine for a token-less API with no browser clients sharing cookies with untrusted pages; revisit if that changes.
 - No rate limiting on `/ingest/` or `login`.
-- `Membership` proves an analyst can see a tenant, not finer-grained
-  authorization within one (e.g. by device kind or severity) — `role`
-  exists on the model but nothing branches on it yet.
-- No pagination on `myTenants` or past ~200 events per `events` query page.
+- `Membership.role` exists, but nothing branches on it yet.
+- `myTenants` isn't paginated, and an `events` page caps at 200.
+
+## Project layout
+
+```
+config/    settings, ASGI routing (HTTP + WebSocket), Celery app
+ingest/    RawAlert model, /ingest/ endpoint, normalization task
+events/    Tenant, Membership, Device, Event, AnalystAction; dashboard; seed_demo
+api/       GraphQL schema: queries, mutations, subscriptions
+```
+
+## Origin
+
+Symbiosis started as a take-home interview project and has since been built out into a working tool.

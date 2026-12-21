@@ -21,7 +21,9 @@ strawberry-graphql-django==0.87.0
 # Admin theme
 django-unfold==0.104.1
 
-# Serving
+# Serving. daphne is also in INSTALLED_APPS so `manage.py runserver`
+# speaks ASGI (websockets included) in dev.
+daphne==4.2.3
 whitenoise==6.12.0
 uvicorn[standard]==0.52.4
 gunicorn==26.2.0
