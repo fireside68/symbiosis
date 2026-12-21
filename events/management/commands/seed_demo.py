@@ -7,11 +7,12 @@ Usage: python manage.py seed_demo
 """
 import json
 
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand
-from django.test import Client
+from django.test import Client, override_settings
 
-from events.models import Membership, Tenant
+from events.models import Event, Membership, Tenant
 
 ALERTS = [
     # (tenant, source_id, source_type, payload)
@@ -56,20 +57,28 @@ class Command(BaseCommand):
         )
         self.stdout.write("Granted analyst membership on Acme Robotics")
 
+        # The test client calls itself "testserver". Let it past a locked-down
+        # ALLOWED_HOSTS, since this request never leaves the process.
         client = Client()
-        for tenant_name, source_id, source_type, payload in ALERTS:
-            resp = client.post(
-                "/ingest/",
-                data=json.dumps(
-                    {
-                        "tenant_id": tenants[tenant_name].id,
-                        "source_id": source_id,
-                        "source_type": source_type,
-                        "payload": payload,
-                    }
-                ),
-                content_type="application/json",
-            )
+        alerts = ALERTS
+        if Event.objects.exists():  # re-running (e.g. on every demo boot) shouldn't pile up duplicates
+            self.stdout.write("Events already present; skipping sample alerts")
+            alerts = []
+        for tenant_name, source_id, source_type, payload in alerts:
+            with override_settings(ALLOWED_HOSTS=["testserver"]):
+                resp = client.post(
+                    "/ingest/",
+                    data=json.dumps(
+                        {
+                            "tenant_id": tenants[tenant_name].id,
+                            "source_id": source_id,
+                            "source_type": source_type,
+                            "payload": payload,
+                        }
+                    ),
+                    content_type="application/json",
+                    headers={"X-Api-Key": settings.INGEST_API_KEY or ""},
+                )
             self.stdout.write(f"Ingested {source_id} -> {tenant_name}: HTTP {resp.status_code}")
 
         self.stdout.write(self.style.SUCCESS("Demo data ready."))

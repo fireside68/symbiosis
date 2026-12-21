@@ -1,10 +1,11 @@
+import hmac
 import json
 
+from django.conf import settings
 from django.db import transaction
 from django.http import JsonResponse, HttpResponseBadRequest
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
-from django.shortcuts import render
 
 from events.models import Tenant
 from ingest.models import RawAlert
@@ -14,6 +15,14 @@ from ingest.tasks import process_raw_alert
 @csrf_exempt
 @require_POST
 def receive_alert(request):
+    # Shared-secret check, only when INGEST_API_KEY is configured (it is on
+    # the public demo). compare_digest so the comparison time leaks nothing.
+    expected = settings.INGEST_API_KEY
+    if expected and not hmac.compare_digest(
+        request.headers.get("X-Api-Key", ""), expected
+    ):
+        return JsonResponse({"error": "invalid or missing X-Api-Key"}, status=401)
+
     try:
         body = json.loads(request.body)
     except json.JSONDecodeError:
