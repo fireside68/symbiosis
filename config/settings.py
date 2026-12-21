@@ -23,6 +23,7 @@ ALLOWED_HOSTS = ["*"] if DEBUG else os.environ.get("ALLOWED_HOSTS", "").split(",
 CSRF_TRUSTED_ORIGINS = [o for o in os.environ.get("CSRF_TRUSTED_ORIGINS", "").split(",") if o]
 
 INSTALLED_APPS = [
+    "daphne",  # makes `manage.py runserver` speak ASGI, so websockets work in dev
     "unfold",
     "unfold.contrib.filters",
     "django.contrib.staticfiles",
