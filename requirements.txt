@@ -15,7 +15,7 @@ channels==4.3.2
 channels_redis==4.3.0
 
 # GraphQL API
-strawberry-graphql==0.324.0
+strawberry-graphql==0.327.2
 strawberry-graphql-django==0.87.0
 
 # Admin theme
