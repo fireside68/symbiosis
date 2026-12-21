@@ -16,6 +16,7 @@ django_asgi_app = get_asgi_application()  # must run before importing anything t
 
 from channels.auth import AuthMiddlewareStack  # noqa: E402
 from channels.routing import ProtocolTypeRouter, URLRouter  # noqa: E402
+from channels.security.websocket import AllowedHostsOriginValidator  # noqa: E402
 from django.urls import path  # noqa: E402
 from strawberry.channels import GraphQLWSConsumer  # noqa: E402
 
@@ -27,9 +28,14 @@ application = ProtocolTypeRouter(
         # AuthMiddlewareStack = CookieMiddleware + SessionMiddleware + AuthMiddleware,
         # so scope["user"] is populated from the session cookie the same way
         # request.user is for the HTTP GraphQLView below.
-        "websocket": AuthMiddlewareStack(
-            URLRouter(
-                [path("graphql/", GraphQLWSConsumer.as_asgi(schema=schema))]
+        # The origin check matters because the socket authenticates by
+        # cookie: without it, any site a logged-in analyst visits could open
+        # a subscription as them (cross-site WebSocket hijacking).
+        "websocket": AllowedHostsOriginValidator(
+            AuthMiddlewareStack(
+                URLRouter(
+                    [path("graphql/", GraphQLWSConsumer.as_asgi(schema=schema))]
+                )
             )
         ),
     }

@@ -4,6 +4,10 @@
 
 ![Symbiosis dashboard: a live feed of security events with severity badges, one claimed and in progress](docs/dashboard.png)
 
+## Live demo
+
+A public demo runs on Fly.io: simulated devices fire an alert every minute or two, and the data resets nightly. Log in as `analyst` / `analystpw1`. *(Link goes here once deployed; see [deploy/FLY.md](deploy/FLY.md).)*
+
 ## What it does
 
 1. **Ingest.** A device `POST`s a raw alert to `/ingest/`. The payload is stored untouched as evidence (`RawAlert`) and the request returns `202 Accepted` immediately.
@@ -15,7 +19,8 @@
 
 - **Claims are a single conditional `UPDATE`.** `claimEvent` runs `UPDATE … WHERE id = ? AND status = 'open' AND tenant_id IN (your tenants)`. If two analysts click Claim at the same instant, the database picks exactly one winner; there's no read-then-write race to lose. See `api/schema.py`.
 - **"Not yours" looks the same as "doesn't exist."** Tenant scoping is folded into that same `WHERE`, so a failed claim never reveals whether an event ID exists in someone else's tenant.
-- **The audit log is append-only at the database level.** A Postgres trigger (`events/migrations/0003_append_only_trigger.py`) raises on any `UPDATE` or `DELETE` of `AnalystAction`. The app can't tamper with history even if it wanted to. Django admin treats `AnalystAction`, `Event` and `RawAlert` as read-only too, so local dev on SQLite doesn't quietly allow what production refuses.
+- **The audit log is append-only at the database level.** A trigger raises on any `UPDATE` or `DELETE` of `AnalystAction`, on Postgres (`events/migrations/0003`) and on SQLite (`0005`). The app can't tamper with history even if it wanted to. Django admin treats `AnalystAction`, `Event` and `RawAlert` as read-only as well. The honest limit: a trigger stops the application, not someone with schema rights. The demo's `reset_demo` command is exactly that, on purpose, and drops and restores the triggers inside one transaction.
+- **Devices authenticate.** When `INGEST_API_KEY` is set, `/ingest/` requires it in an `X-Api-Key` header, compared in constant time. The WebSocket endpoint checks `Origin` against `ALLOWED_HOSTS`, because it authenticates by session cookie and would otherwise be open to cross-site WebSocket hijacking.
 - **Tenant isolation is checked at every entry point.** The `events` query, both mutations and the live subscription each verify membership on their own. The subscription checks the WebSocket's session user, since that is a different code path from the HTTP resolvers.
 - **Evidence and interpretation are separate tables.** `RawAlert` keeps the payload exactly as received; `Event` is Symbiosis's reading of it. Re-scoring or fixing a parser never destroys the original.
 - **Two clocks per event.** `occurred_at` is what the device claims (and an attacker could influence); `received_at` is what the server knows.
@@ -32,7 +37,7 @@
 | API | GraphQL with [Strawberry](https://strawberry.rocks/): queries, mutations, subscriptions |
 | Realtime | Django Channels; Redis channel layer in production, in-memory locally |
 | Background work | Celery; Redis broker in production, eager (inline) locally |
-| Database | PostgreSQL 16 in production, SQLite for zero-setup local dev |
+| Database | PostgreSQL 16 in production; SQLite for local dev and the single-machine public demo |
 | Admin | Django admin with [Unfold](https://unfoldadmin.com/) for tenants and memberships |
 | Auth | Django sessions, shared by HTTP and WebSocket connections |
 
@@ -51,6 +56,8 @@ python manage.py runserver
 Open <http://localhost:8000/dashboard/> and log in as `analyst` / `analystpw1`.
 
 With no `REDIS_URL` set, everything runs in one process: Celery tasks execute inline and the channel layer is in memory. That's enough to see the whole flow.
+
+To have simulated devices keep the feed moving, run `python manage.py simulate_alerts` in a second terminal.
 
 ### Demo accounts (from `seed_demo`)
 
@@ -125,6 +132,8 @@ coverage run manage.py test && coverage report     # 100% on measured app code
 
 The suite covers the claim race, cross-tenant rejection that doesn't leak whether an event exists, the HTTP and WebSocket auth paths separately, live delivery over a real Channels `WebsocketCommunicator`, read-only admin enforcement (actual add/change/delete attempts), and ingest validation and idempotency.
 
+`events/test_demo.py` covers the demo machinery: the ingest API key, the SQLite trigger, `reset_demo` restoring the triggers it drops, and the simulator's daily reset schedule.
+
 `events/test_postgres.py` covers what SQLite can't: the append-only trigger rejecting `UPDATE`/`DELETE`, and a real concurrency test where 10 threads on 10 connections hit the same claim at once through a `threading.Barrier` and exactly one wins. They run when `DATABASE_URL` points at Postgres:
 
 ```bash
@@ -139,6 +148,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs two jobs on every push and PR: 
 - No password reset or self-service accounts; users come from `createsuperuser` or `seed_demo`.
 - `login`/`logout` share the CSRF-exempt GraphQL endpoint. Fine for a token-less API with no browser clients sharing cookies with untrusted pages; revisit if that changes.
 - No rate limiting on `/ingest/` or `login`.
+- Ingest uses one shared API key; per-device or per-tenant keys would be the next step.
 - `Membership.role` exists, but nothing branches on it yet.
 - `myTenants` isn't paginated, and an `events` page caps at 200.
 
@@ -147,8 +157,10 @@ GitHub Actions (`.github/workflows/ci.yml`) runs two jobs on every push and PR: 
 ```
 config/    settings, ASGI routing (HTTP + WebSocket), Celery app
 ingest/    RawAlert model, /ingest/ endpoint, normalization task
-events/    Tenant, Membership, Device, Event, AnalystAction; dashboard; seed_demo
+events/    Tenant, Membership, Device, Event, AnalystAction; dashboard;
+           seed_demo, reset_demo and simulate_alerts commands
 api/       GraphQL schema: queries, mutations, subscriptions
+deploy/    container start script and Fly.io deploy guide (Dockerfile, fly.toml at root)
 ```
 
 ## Origin

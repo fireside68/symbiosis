@@ -9,6 +9,7 @@ omit =
     config/celery.py
     */tests.py
     events/test_postgres.py
+    events/test_demo.py
     events/management/commands/seed_demo.py
 
 [report]
